@@ -1,0 +1,110 @@
+name: Package WordPress Plugin
+
+# Builds the installable ZIP and publishes GitHub Release v<version> when the
+# plugin header version has no tag yet. No tests run here; test locally before
+# bumping the version. Version source: the Version header in relevant-recent-posts.php.
+#
+# Push to main: publishes only when tag v<version> does not exist.
+# Manual run: always builds the ZIP as an Actions artifact; set "publish" to
+# create the Release for the current version when its tag is still missing.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create the GitHub Release for the current version if tag v<version> does not exist
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build release ZIP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Read version and check tag
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -I .github/scripts/build-plugin-zip.py version --main relevant-recent-posts.php)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null 2>&1; then
+            tag_exists=true
+          else
+            tag_exists=false
+          fi
+          build=false
+          publish=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            build=true
+            if [ "$PUBLISH_INPUT" = "true" ] && [ "$tag_exists" = "false" ]; then publish=true; fi
+          elif [ "$tag_exists" = "false" ]; then
+            build=true
+            publish=true
+          fi
+          {
+            echo "tag_exists=$tag_exists"
+            echo "build=$build"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version tag_exists=$tag_exists build=$build publish=$publish"
+
+      - name: Build and verify ZIP
+        if: steps.version.outputs.build == 'true'
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/build-plugin-zip.py build \
+            --slug relevant-recent-posts \
+            --main relevant-recent-posts.php \
+            --include relevant-recent-posts.php \
+            --include LICENSE \
+            --out dist
+          test "$(python3 -I .github/scripts/build-plugin-zip.py version --main relevant-recent-posts.php)" = "${{ steps.version.outputs.version }}"
+
+      - name: Upload workflow artifact
+        if: steps.version.outputs.build == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relevant-recent-posts-${{ steps.version.outputs.version }}
+          path: |
+            dist/relevant-recent-posts-${{ steps.version.outputs.version }}.zip
+            dist/relevant-recent-posts.zip
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "v${VERSION}" \
+            "dist/relevant-recent-posts-${VERSION}.zip" \
+            "dist/relevant-recent-posts.zip" \
+            --target "$GITHUB_SHA" \
+            --title "Relevant Recent Posts ${VERSION}" \
+            --notes "Installable WordPress ZIP for Relevant Recent Posts ${VERSION} built from ${GITHUB_SHA}. Upload the ZIP under Plugins, Add New, Upload Plugin."
+
+      - name: Report skipped release
+        if: steps.version.outputs.publish != 'true'
+        run: echo "No Release created (tag v${{ steps.version.outputs.version }} exists or manual run without publish)."
